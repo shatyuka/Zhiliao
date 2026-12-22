@@ -3,6 +3,7 @@ package com.shatyuka.zhiliao.hooks;
 import com.shatyuka.zhiliao.Helper;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.List;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -19,6 +20,7 @@ public class CustomFilter implements IHook {
     static Class<?> ApiElement;
     static Class<?> Card;
     static Class<?> TextElement;
+    static Class<?> HtmlTextElement;
     static Class<?> Line;
     static Class<?> Avatar;
     static Class<?> Video;
@@ -39,6 +41,7 @@ public class CustomFilter implements IHook {
     static Field Element_id;
     static Field Line_elements;
     static Field TextElement_text;
+    static Field HtmlTextElement_text;
 
     @Override
     public String getName() {
@@ -73,6 +76,23 @@ public class CustomFilter implements IHook {
             TextElement = classLoader.loadClass("com.zhihu.android.ui.shared.sdui.model.TextElement");
             TextElement_text = TextElement.getDeclaredField("text");
             TextElement_text.setAccessible(true);
+            // 11.19.0/11.20.0: HtmlTextElement extends Element directly (not
+            // TextElement) and carries its own private String text, so reading
+            // it through TextElement_text throws IllegalArgumentException.
+            // Resolve it optionally: absent on older fixtures, where the
+            // fields stay null and getElementText() falls back generically.
+            try {
+                HtmlTextElement = classLoader.loadClass("com.zhihu.android.ui.shared.sdui.model.HtmlTextElement");
+                try {
+                    HtmlTextElement_text = HtmlTextElement.getDeclaredField("text");
+                    HtmlTextElement_text.setAccessible(true);
+                } catch (NoSuchFieldException ignored) {
+                    HtmlTextElement_text = null;
+                }
+            } catch (ClassNotFoundException ignored) {
+                HtmlTextElement = null;
+                HtmlTextElement_text = null;
+            }
             Line = classLoader.loadClass("com.zhihu.android.ui.shared.sdui.model.Line");
             Line_elements = Line.getDeclaredField("elements");
             Line_elements.setAccessible(true);
@@ -90,6 +110,67 @@ public class CustomFilter implements IHook {
         ApiText_panel_text = ApiText.getField("panel_text");
         ApiLine_elements = ApiLine.getField("elements");
         ApiElement_text = ApiElement.getField("text");
+    }
+
+    /** True for either SDUI text element type (TextElement or HtmlTextElement). */
+    static boolean isTextElement(Object element) {
+        return element != null
+                && ((TextElement != null && TextElement.isInstance(element))
+                || (HtmlTextElement != null && HtmlTextElement.isInstance(element)));
+    }
+
+    /**
+     * Safely reads the {@code text} of an SDUI element. {@code HtmlTextElement}
+     * does not extend {@code TextElement} in 11.19.0/11.20.0, so a direct
+     * {@code TextElement_text.get(element)} on it throws
+     * {@link IllegalArgumentException}. Dispatches on the resolved classes,
+     * then falls back to a declared {@code String text} field found by walking
+     * the hierarchy, then to a public no-arg {@code getText()}. Returns null
+     * (never throws) for null / non-text / unreadable elements.
+     */
+    static String getElementText(Object element) {
+        if (element == null) {
+            return null;
+        }
+        if (TextElement != null && TextElement.isInstance(element) && TextElement_text != null) {
+            try {
+                Object value = TextElement_text.get(element);
+                return value instanceof String ? (String) value : null;
+            } catch (IllegalAccessException ignored) {
+                // fall through to the generic lookup below
+            }
+        }
+        if (HtmlTextElement != null && HtmlTextElement.isInstance(element) && HtmlTextElement_text != null) {
+            try {
+                Object value = HtmlTextElement_text.get(element);
+                return value instanceof String ? (String) value : null;
+            } catch (IllegalAccessException ignored) {
+                // fall through to the generic lookup below
+            }
+        }
+        for (Class<?> c = element.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field field = c.getDeclaredField("text");
+                if (field.getType() == String.class) {
+                    field.setAccessible(true);
+                    Object value = field.get(element);
+                    return value instanceof String ? (String) value : null;
+                }
+            } catch (NoSuchFieldException | IllegalAccessException ignored) {
+                // try the next superclass / getText()
+            }
+        }
+        try {
+            Method getText = element.getClass().getMethod("getText");
+            if (getText.getReturnType() == String.class) {
+                getText.setAccessible(true);
+                Object value = getText.invoke(element);
+                return value instanceof String ? (String) value : null;
+            }
+        } catch (NoSuchMethodException | IllegalAccessException | java.lang.reflect.InvocationTargetException ignored) {
+            // no usable getText()
+        }
+        return null;
     }
 
     @Override
@@ -134,23 +215,27 @@ public class CustomFilter implements IHook {
                             String author = null;
                             String content = null;
                             List<?> elements = (List<?>) Card_elements.get(result);
+                            if (elements != null) {
                             for (Object element : elements) {
+                                if (element == null) {
+                                    continue;
+                                }
                                 String id = (String) Element_id.get(element);
                                 if (id == null) {
                                     continue;
                                 }
                                 if (title == null && author == null && id.equals("Text")) {
-                                    title = (String) TextElement_text.get(element);
+                                    title = getElementText(element);
                                     continue;
                                 }
                                 if (author == null && content == null && element.getClass() == Line && id.equals("0")) {
                                     List<?> lineElements = (List<?>) Line_elements.get(element);
-                                    if (!lineElements.isEmpty()) {
+                                    if (lineElements != null && !lineElements.isEmpty()) {
                                         Object avatarElement = lineElements.get(0);
-                                        if (avatarElement.getClass() == Avatar) {
+                                        if (avatarElement != null && avatarElement.getClass() == Avatar) {
                                             for (Object lineElement : lineElements) {
-                                                if (lineElement.getClass() == TextElement) {
-                                                    author = (String) TextElement_text.get(lineElement);
+                                                if (isTextElement(lineElement)) {
+                                                    author = getElementText(lineElement);
                                                     break;
                                                 }
                                             }
@@ -159,11 +244,12 @@ public class CustomFilter implements IHook {
                                     }
                                 }
                                 if (content == null && id.endsWith("_summary")) {
-                                    content = (String) TextElement_text.get(element);
+                                    content = getElementText(element);
                                 }
                                 if (element.getClass() == Video) {
                                     hasVideo = true;
                                 }
+                            }
                             }
 
                             if (filter(type, hasVideo, title, author, content)) {

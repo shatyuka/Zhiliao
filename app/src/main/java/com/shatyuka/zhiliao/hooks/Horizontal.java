@@ -46,13 +46,26 @@ public class Horizontal implements IHook {
     static float width;
     static float height;
 
+    /** Recomputed on every init(): true when the host's shapes no longer
+     *  support horizontal swipe safely (e.g. 11.20.0). */
+    static boolean unsupported;
+
     @Override
     public String getName() {
         return "左右划切换回答";
     }
 
+    private static void log(String msg) {
+        try {
+            XposedBridge.log("[Zhiliao][Horizontal] " + msg);
+        } catch (Throwable ignored) {
+            System.err.println("[Zhiliao][Horizontal] " + msg);
+        }
+    }
+
     @Override
     public void init(ClassLoader classLoader) throws Throwable {
+        unsupported = false;
         ActionSheetLayout = classLoader.loadClass("com.zhihu.android.content.widget.ActionSheetLayout");
         NestChildScrollChange = classLoader.loadClass("com.zhihu.android.answer.module.content.AnswerContentView$mNestChildScrollChange$1");
         AnswerContentView = classLoader.loadClass("com.zhihu.android.answer.module.content.AnswerContentView");
@@ -85,6 +98,22 @@ public class Horizontal implements IHook {
 
         ActionSheetLayout_callbackList = ActionSheetLayout.getDeclaredField("z");
         ActionSheetLayout_callbackList.setAccessible(true);
+        // 11.20.0: ActionSheetLayout.z is a private int, not the List of
+        // nest-scroll callbacks older versions stored there. Iterating it
+        // as a List throws ClassCastException on the first swipe, and the
+        // answer page is now a vertical ViewPager2 (nextAnswer/lastAnswer
+        // resolve to VerticalPagerContainer.x1/y1(h), invoked on a
+        // MixPagerContainer receiver). Disable the feature on this shape
+        // instead of installing hooks that crash; legacy versions keep
+        // the full implementation below.
+        if (!List.class.isAssignableFrom(ActionSheetLayout_callbackList.getType())) {
+            unsupported = true;
+            log("disabled: ActionSheetLayout.z is " + ActionSheetLayout_callbackList.getType().getName()
+                    + ", not a List of callbacks (11.20.0 shape); horizontal swipe not installed");
+            height = Helper.scale * 160 / 5;
+            width = height / 2;
+            return;
+        }
 
         if (Helper.versionCode > 2614) {
             MixPagerContainer = classLoader.loadClass("com.zhihu.android.mix.widget.MixPagerContainer");
@@ -105,6 +134,22 @@ public class Horizontal implements IHook {
             } catch (NoSuchMethodException e) {
                 nextAnswer = Helper.getMethodByParameterTypes(VerticalPagerContainer, 1, UserAction);
                 lastAnswer = Helper.getMethodByParameterTypes(VerticalPagerContainer, 0, UserAction);
+            }
+
+            // 11.20.0 resolves next/last to VerticalPagerContainer.x1/y1(h),
+            // not the legacy a/b pair the swipe handler invokes through the
+            // MixPagerContainer receiver. Treat any other shape as
+            // unsupported rather than installing a crashing invocation.
+            if (nextAnswer == null || lastAnswer == null
+                    || !nextAnswer.getName().equals("a") || !lastAnswer.getName().equals("b")) {
+                unsupported = true;
+                log("disabled: nextAnswer/lastAnswer resolved to "
+                        + (nextAnswer == null ? "null" : nextAnswer.getName())
+                        + "/" + (lastAnswer == null ? "null" : lastAnswer.getName())
+                        + " instead of legacy a/b (11.20.0 shape); horizontal swipe not installed");
+                height = Helper.scale * 160 / 5;
+                width = height / 2;
+                return;
             }
 
             UserAction_DRAG_UP = UserAction.getField("DRAG_UP");
@@ -133,6 +178,10 @@ public class Horizontal implements IHook {
 
     @Override
     public void hook() throws Throwable {
+        if (unsupported) {
+            log("hook() skipped: horizontal swipe disabled for this host version");
+            return;
+        }
         if (Helper.prefs.getBoolean("switch_mainswitch", false) && Helper.prefs.getBoolean("switch_horizontal", false)) {
             XposedHelpers.findAndHookMethod(ActionSheetLayout, "onTouchEvent", MotionEvent.class, new XC_MethodHook() {
                 float old_x = 0;

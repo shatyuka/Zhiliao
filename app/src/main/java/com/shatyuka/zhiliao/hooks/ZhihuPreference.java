@@ -96,6 +96,14 @@ public class ZhihuPreference implements IHook {
 
     static Constructor<?> ZHIntent_ctor;
 
+    // Resolved in init() so hook() never re-looks them up by obfuscated name
+    // (a missing lookup there would surface as an NPE instead of an init failure).
+    static Method inflateByResource;
+    static Method baseInitMethod;
+    static Method debugOnPreferenceChangeMethod;
+    static Method editTextSetTextMethod;
+    static Method seekBarProgressMethod;
+
     static String getLayoutResId_MethodName;
     static String getResourceId_MethodName;
     static String onCreate_MethodName;
@@ -112,16 +120,12 @@ public class ZhihuPreference implements IHook {
         DebugFragment = classLoader.loadClass("com.zhihu.android.app.ui.fragment.DebugFragment");
         Preference = classLoader.loadClass("androidx.preference.Preference");
         SwitchPreference = classLoader.loadClass("com.zhihu.android.app.ui.widget.SwitchPreference");
-        try {
-            OnPreferenceChangeListener = classLoader.loadClass("androidx.preference.Preference$d");
-            OnPreferenceClickListener = classLoader.loadClass("androidx.preference.Preference$e");
-        } catch (ClassNotFoundException e) {
-            OnPreferenceChangeListener = classLoader.loadClass("androidx.preference.Preference$c");
-            OnPreferenceClickListener = classLoader.loadClass("androidx.preference.Preference$d");
-        }
-        PreferenceFragmentCompat = classLoader.loadClass("androidx.preference.g");
-        PreferenceManager = classLoader.loadClass("androidx.preference.j");
-        PreferenceInflater = classLoader.loadClass("androidx.preference.i");
+        // Listener interfaces are identified by their method signature, not by
+        // inner-class letter: (Preference, Object) -> boolean is the change
+        // listener, (Preference) -> boolean is the click listener. The letters
+        // ($c/$d in 6.x-8.x, $d/$e in 11.20) differ per build.
+        OnPreferenceChangeListener = findPreferenceListenerInterface(Preference, true);
+        OnPreferenceClickListener = findPreferenceListenerInterface(Preference, false);
         PageInfoType = classLoader.loadClass("com.zhihu.android.data.analytics.PageInfoType");
         ZHIntent = classLoader.loadClass("com.zhihu.android.answer.entrance.AnswerPagerEntance").getMethod("buildIntent", long.class).getReturnType();
         MainActivity = classLoader.loadClass("com.zhihu.android.app.ui.activity.MainActivity");
@@ -129,101 +133,393 @@ public class ZhihuPreference implements IHook {
         PreferenceGroup = classLoader.loadClass("androidx.preference.PreferenceGroup");
         EditTextPreference = classLoader.loadClass("androidx.preference.EditTextPreference");
         SeekBarPreference = classLoader.loadClass("androidx.preference.SeekBarPreference");
-        try {
-            OnSeekBarChangeListener = classLoader.loadClass("androidx.preference.SeekBarPreference$1");
-        } catch (ClassNotFoundException e) {
-            OnSeekBarChangeListener = classLoader.loadClass("androidx.preference.SeekBarPreference$a");
-        }
         ListPreference = classLoader.loadClass("androidx.preference.ListPreference");
         TooltipCompat = classLoader.loadClass("androidx.appcompat.widget.TooltipCompat");
 
-        try {
-            findPreference = SettingsFragment.getMethod("a", CharSequence.class);
-            setSummary = Preference.getMethod("a", CharSequence.class);
-            setIcon = Preference.getMethod("a", Drawable.class);
-            setVisible = Preference.getMethod("c", boolean.class);
-            getKey = Preference.getMethod("C");
-            setChecked = SwitchPreference.getMethod("g", boolean.class);
-            getText = EditTextPreference.getMethod("i");
-            getResourceId_MethodName = "v";
-        } catch (NoSuchMethodException ignore) {
-            findPreference = Helper.getMethodByParameterTypes(BasePreferenceFragment.getSuperclass(), CharSequence.class);
-            setSummary = Preference.getMethod("B0", CharSequence.class);
-            setIcon = Preference.getMethod("r0", Drawable.class);
-            setVisible = Preference.getMethod("E0", boolean.class);
-            getKey = Preference.getMethod("o");
-            setChecked = SwitchPreference.getMethod("O0", boolean.class);
-            getText = EditTextPreference.getMethod("R0");
-            getResourceId_MethodName = "p";
+        // The PreferenceFragmentCompat / PreferenceManager / PreferenceInflater
+        // triple sits at different obfuscated package letters per build
+        // (g/j/i in 6.x and 11.20, f/i/h in 8.x, h/k/j in 11.19). The same
+        // letter points at a different class in different builds, so pick
+        // the first triple that structurally provides every operation this
+        // hook needs instead of hard-coding one build's letters.
+        Class<?>[] triplet = resolvePreferenceTriplet(classLoader);
+        PreferenceFragmentCompat = triplet[0];
+        PreferenceManager = triplet[1];
+        PreferenceInflater = triplet[2];
+
+        // findPreference: (CharSequence) -> Preference, declared on the
+        // fragment-compat superclass chain (a in 6.x-8.x, R3 in 11.20).
+        findPreference = findMethodByParams(BasePreferenceFragment, new Class<?>[]{CharSequence.class}, Preference, false);
+        if (findPreference == null) {
+            throw new NoSuchMethodException("findPreference (CharSequence) -> Preference in " + BasePreferenceFragment.getName() + " hierarchy");
+        }
+        // setSummary: void (CharSequence|String). a in 6.x-8.x, V0(CharSequence)
+        // in 11.20 (writes the summary field; the int overload U0 delegates to it),
+        // B0(CharSequence) in intermediate builds, C0(CharSequence) in 11.19
+        // (writes the same summary field; E0 in 11.19 / X0 in 11.20 writes
+        // the title field instead, so the CharSequence name alone is not
+        // enough -- each build's summary setter is the one whose int
+        // overload delegates to it: B0 in 11.19, U0 in 11.20).
+        setSummary = findMethodByNameCandidates(Preference, new String[]{"a", "V0", "C0", "B0"},
+                new Class<?>[]{CharSequence.class}, void.class, "setSummary(CharSequence)");
+        if (setSummary == null) {
+            setSummary = findMethodByNameCandidates(Preference, new String[]{"B0", "V0"},
+                    new Class<?>[]{String.class}, void.class, "setSummary(String)");
+        }
+        if (setSummary == null) {
+            throw new NoSuchMethodException("setSummary(CharSequence|String) on " + Preference.getName());
+        }
+        // setIcon: void (Drawable). a in 6.x-8.x, G0 in 11.20, s0 in 11.19,
+        // r0 intermediate. Only one Drawable setter exists per build.
+        setIcon = findMethodByNameCandidates(Preference, new String[]{"a", "G0", "s0", "r0"},
+                new Class<?>[]{Drawable.class}, void.class, "setIcon(Drawable)");
+        if (setIcon == null) {
+            throw new NoSuchMethodException("setIcon(Drawable) on " + Preference.getName());
+        }
+        // setVisible: void (boolean). c in 6.x-8.x, Z0 in 11.20 (writes the
+        // visible flag and notifies the hierarchy), E0(boolean) intermediate.
+        // F0 in 11.19 is the same final setter: writes the visible flag and
+        // notifies the hierarchy through the Preference$c listener.
+        setVisible = findMethodByNameCandidates(Preference, new String[]{"c", "Z0", "F0", "E0"},
+                new Class<?>[]{boolean.class}, void.class, "setVisible(boolean)");
+        if (setVisible == null) {
+            throw new NoSuchMethodException("setVisible(boolean) on " + Preference.getName());
+        }
+        // getKey: () -> String returning the key field (the String set from
+        // the key attribute in the constructor). C in 6.x-8.x, r in 11.20,
+        // p in 11.19. The other no-arg String getters return the dependency
+        // (n in 11.20, m in 11.19) or the fragment name (k in 11.20), so
+        // they stay last-resort candidates only; r/p must win first.
+        getKey = findMethodByNameCandidates(Preference, new String[]{"C", "r", "p", "n", "k"},
+                new Class<?>[0], String.class, "getKey()");
+        if (getKey == null) {
+            throw new NoSuchMethodException("getKey () -> String on " + Preference.getName());
+        }
+        // setChecked: void (boolean) on SwitchPreference/TwoStatePreference.
+        // g in 6.x-8.x, l1 in 11.20 (writes the checked flag and syncs the
+        // view), P0 in 11.19 (same behaviour; Q0 in 11.19 / m1 in 11.20
+        // only writes the disabled-by-default flag), O0 intermediate.
+        setChecked = findMethodByNameCandidates(SwitchPreference, new String[]{"g", "l1", "P0", "O0"},
+                new Class<?>[]{boolean.class}, void.class, "setChecked(boolean)");
+        if (setChecked == null) {
+            throw new NoSuchMethodException("setChecked(boolean) on " + SwitchPreference.getName());
+        }
+        // getText: () -> String. i in 6.x-8.x, n1 in 11.20, S0 in 11.19,
+        // R0 intermediate.
+        getText = findMethodByNameCandidates(EditTextPreference, new String[]{"i", "n1", "S0", "R0"},
+                new Class<?>[0], String.class, "getText()");
+        if (getText == null) {
+            throw new NoSuchMethodException("getText () -> String on " + EditTextPreference.getName());
+        }
+        // Layout-resource getter: () -> int returning the layout-resource
+        // field. In 6.x-8.x this is v(), in 11.20 it is s() (v() there is
+        // getOrder()), and in 11.19 it is r() (s() there is getOrder()).
+        // All three are final no-arg int getters, and the rejected
+        // candidates return other types (Intent/String), so trying r, s, v
+        // in that order with a final-int check picks the right one per build.
+        getResourceId_MethodName = findIntGetterName(Preference, new String[]{"r", "s", "v"});
+        if (getResourceId_MethodName == null) {
+            throw new NoSuchMethodException("getLayoutResId () -> int on " + Preference.getName());
         }
 
-        getLayoutResId_MethodName = Arrays.stream(BasePreferenceFragment.getDeclaredMethods())
-                .filter(method -> Modifier.isAbstract(method.getModifiers())
-                        && method.getReturnType() == int.class
-                        && method.getParameterCount() == 0).findFirst().get().getName();
+        getLayoutResId_MethodName = findAbstractMethodName(BasePreferenceFragment, int.class, "getLayoutResId");
+        onCreate_MethodName = findAbstractMethodName(BasePreferenceFragment, void.class, "onCreate");
 
-        onCreate_MethodName = Arrays.stream(BasePreferenceFragment.getDeclaredMethods())
-                .filter(method -> Modifier.isAbstract(method.getModifiers())
-                        && method.getReturnType() == void.class
-                        && method.getParameterCount() == 0).findFirst().get().getName();
-
-        setOnPreferenceChangeListener = Helper.getMethodByParameterTypes(Preference, OnPreferenceChangeListener);
-        setOnPreferenceClickListener = Helper.getMethodByParameterTypes(Preference, OnPreferenceClickListener);
-        try {
-            setSharedPreferencesName = PreferenceManager.getMethod("a", String.class);
-            addPreferencesFromResource = PreferenceFragmentCompat.getMethod("b", int.class);
-            inflate = PreferenceInflater.getMethod("a", XmlPullParser.class, PreferenceGroup);
-        } catch (NoSuchMethodException e) {
-            PreferenceFragmentCompat = classLoader.loadClass("androidx.preference.f");
-            PreferenceManager = classLoader.loadClass("androidx.preference.i");
-            PreferenceInflater = classLoader.loadClass("androidx.preference.h");
-            setSharedPreferencesName = Helper.getMethodByParameterTypes(PreferenceManager, String.class);
-            try {
-                addPreferencesFromResource = PreferenceFragmentCompat.getMethod("b", int.class);
-            } catch (NoSuchMethodException e2) {
-                addPreferencesFromResource = Helper.getMethodByParameterTypes(PreferenceFragmentCompat, int.class);
-                addPreferencesFromResourceAlt = Helper.getMethodByParameterTypes(PreferenceFragmentCompat, 1, int.class);
+        setOnPreferenceChangeListener = findMethodByParams(Preference, new Class<?>[]{OnPreferenceChangeListener}, void.class, true);
+        if (setOnPreferenceChangeListener == null) {
+            throw new NoSuchMethodException("setOnPreferenceChangeListener(" + OnPreferenceChangeListener.getName() + ") on " + Preference.getName());
+        }
+        setOnPreferenceClickListener = findMethodByParams(Preference, new Class<?>[]{OnPreferenceClickListener}, void.class, true);
+        if (setOnPreferenceClickListener == null) {
+            throw new NoSuchMethodException("setOnPreferenceClickListener(" + OnPreferenceClickListener.getName() + ") on " + Preference.getName());
+        }
+        // setSharedPreferencesName: void (String). a in 6.x-8.x, t in 11.20.
+        setSharedPreferencesName = findMethodByNameCandidates(PreferenceManager, new String[]{"a", "t"},
+                new Class<?>[]{String.class}, void.class, "setSharedPreferencesName(String)");
+        if (setSharedPreferencesName == null) {
+            setSharedPreferencesName = findMethodByParams(PreferenceManager, new Class<?>[]{String.class}, void.class, true);
+        }
+        if (setSharedPreferencesName == null) {
+            throw new NoSuchMethodException("setSharedPreferencesName(String) on " + PreferenceManager.getName());
+        }
+        // addPreferencesFromResource: void (int). "b" is the name in 6.x-8.x
+        // (their g/f also declare a second void(int) method, which the old
+        // code only used as an Alt when "b" was absent, so Alt stays null
+        // whenever "b" resolves); Yh in 11.20. Any other void(int) method is
+        // the Alt overload when "b" does not exist.
+        addPreferencesFromResource = findMethodByNameCandidates(PreferenceFragmentCompat, new String[]{"b"},
+                new Class<?>[]{int.class}, void.class, "addPreferencesFromResource(int)");
+        if (addPreferencesFromResource == null) {
+            java.util.List<Method> intMethods = collectMethodsByParams(PreferenceFragmentCompat, new Class<?>[]{int.class}, void.class);
+            if (intMethods.isEmpty()) {
+                throw new NoSuchMethodException("addPreferencesFromResource(int) on " + PreferenceFragmentCompat.getName());
             }
-            inflate = Helper.getMethodByParameterTypes(PreferenceInflater, XmlPullParser.class, PreferenceGroup);
+            addPreferencesFromResource = intMethods.get(0);
+            addPreferencesFromResourceAlt = intMethods.size() > 1 ? intMethods.get(1) : null;
+        } else {
+            addPreferencesFromResourceAlt = null;
+        }
+        // PreferenceInflater.inflate: (XmlPullParser, PreferenceGroup) -> Preference
+        // and (int, PreferenceGroup) -> Preference. a in 6.x-8.x, e/d in 11.20.
+        inflate = findMethodByParams(PreferenceInflater, new Class<?>[]{XmlPullParser.class, PreferenceGroup}, Preference, true);
+        if (inflate == null) {
+            throw new NoSuchMethodException("inflate(XmlPullParser, PreferenceGroup) on " + PreferenceInflater.getName());
+        }
+        inflateByResource = findMethodByParams(PreferenceInflater, new Class<?>[]{int.class, PreferenceGroup}, Preference, true);
+        if (inflateByResource == null) {
+            throw new NoSuchMethodException("inflate(int, PreferenceGroup) on " + PreferenceInflater.getName());
         }
         getContext = BasePreferenceFragment.getMethod("getContext");
         setTooltipText = TooltipCompat.getMethod("setTooltipText", View.class, CharSequence.class);
-        startFragment = Helper.getMethodByParameterTypes(BasePreferenceFragment, ZHIntent);
-
-        try {
-            SeekBarPreference_mMin = SeekBarPreference.getDeclaredField("b");
-            SeekBarPreference_mMin.setAccessible(true);
-            SeekBarPreference_mSeekBarValueTextView = SeekBarPreference.getDeclaredField("h");
-            SeekBarPreference_mSeekBarValueTextView.setAccessible(true);
-            OnSeekBarChangeListener_seekBarPreferenceInstance = OnSeekBarChangeListener.getDeclaredField("a");
-            OnSeekBarChangeListener_seekBarPreferenceInstance.setAccessible(true);
-            ListPreference_mEntries = ListPreference.getDeclaredField("a");
-            ListPreference_mEntries.setAccessible(true);
-            ListPreference_mEntryValues = ListPreference.getDeclaredField("b");
-            ListPreference_mEntryValues.setAccessible(true);
-        } catch (NoSuchFieldException e) {
-            SeekBarPreference_mMin = SeekBarPreference.getDeclaredField("Y");
-            SeekBarPreference_mMin.setAccessible(true);
-            SeekBarPreference_mSeekBarValueTextView = Helper.findFieldByType(SeekBarPreference, TextView.class);
-            if (SeekBarPreference_mSeekBarValueTextView == null) {
-                throw new NoSuchFieldException("mSeekBarValueTextView");
-            }
-            SeekBarPreference_mSeekBarValueTextView.setAccessible(true);
-            OnSeekBarChangeListener_seekBarPreferenceInstance = OnSeekBarChangeListener.getDeclaredField("j");
-            OnSeekBarChangeListener_seekBarPreferenceInstance.setAccessible(true);
-            ListPreference_mEntries = ListPreference.getDeclaredFields()[0];
-            ListPreference_mEntries.setAccessible(true);
-            ListPreference_mEntryValues = ListPreference.getDeclaredFields()[1];
-            ListPreference_mEntryValues.setAccessible(true);
+        startFragment = findMethodByParams(BasePreferenceFragment, new Class<?>[]{ZHIntent}, void.class, false);
+        if (startFragment == null) {
+            throw new NoSuchMethodException("startFragment(" + ZHIntent.getName() + ") on " + BasePreferenceFragment.getName());
+        }
+        baseInitMethod = findMethodByParams(BasePreferenceFragment, new Class<?>[]{Bundle.class, String.class}, void.class, true);
+        if (baseInitMethod == null) {
+            throw new NoSuchMethodException("BasePreferenceFragment init (Bundle, String)");
+        }
+        debugOnPreferenceChangeMethod = findMethodByParams(DebugFragment, new Class<?>[]{Preference, Object.class}, boolean.class, true);
+        if (debugOnPreferenceChangeMethod == null) {
+            throw new NoSuchMethodException("DebugFragment onPreferenceChange (Preference, Object)");
+        }
+        editTextSetTextMethod = findMethodByParams(EditTextPreference, new Class<?>[]{String.class}, void.class, true);
+        if (editTextSetTextMethod == null) {
+            throw new NoSuchMethodException("EditTextPreference setText(String)");
+        }
+        seekBarProgressMethod = findMethodByParams(SeekBarPreference, new Class<?>[]{int.class, boolean.class}, void.class, true);
+        if (seekBarProgressMethod == null) {
+            throw new NoSuchMethodException("SeekBarPreference onProgressChanged (int, boolean)");
         }
 
+        // SeekBarPreference mMin: int field "b" in 6.x-8.x, "Y" in 11.20
+        // (clamped against in the private (int, boolean) progress method).
+        SeekBarPreference_mMin = null;
+        for (String name : new String[]{"b", "Y"}) {
+            try {
+                Field candidate = SeekBarPreference.getDeclaredField(name);
+                if (candidate.getType() == int.class) {
+                    SeekBarPreference_mMin = candidate;
+                    break;
+                }
+            } catch (NoSuchFieldException ignored) {
+                // try the next candidate name
+            }
+        }
+        if (SeekBarPreference_mMin == null) {
+            throw new NoSuchFieldException("SeekBarPreference mMin (int field 'b' or 'Y')");
+        }
+        SeekBarPreference_mMin.setAccessible(true);
+        // The value TextView is the only TextView field in both generations.
+        SeekBarPreference_mSeekBarValueTextView = Helper.findFieldByType(SeekBarPreference, TextView.class);
+        if (SeekBarPreference_mSeekBarValueTextView == null) {
+            throw new NoSuchFieldException("SeekBarPreference mSeekBarValueTextView (TextView field)");
+        }
+        SeekBarPreference_mSeekBarValueTextView.setAccessible(true);
+        // The OnSeekBarChangeListener is the inner class implementing
+        // SeekBar.OnSeekBarChangeListener and holding a SeekBarPreference
+        // reference ($1 in 6.x-8.x, $a in 11.20; $b is the OnKeyListener).
+        OnSeekBarChangeListener = findSeekBarChangeListenerClass(SeekBarPreference);
+        OnSeekBarChangeListener_seekBarPreferenceInstance = Helper.findFieldByType(OnSeekBarChangeListener, SeekBarPreference);
+        if (OnSeekBarChangeListener_seekBarPreferenceInstance == null) {
+            throw new NoSuchFieldException("OnSeekBarChangeListener SeekBarPreference instance field");
+        }
+        OnSeekBarChangeListener_seekBarPreferenceInstance.setAccessible(true);
+        // ListPreference entries / entryValues: the two CharSequence[] fields,
+        // in declaration order (a/b in 6.x-8.x, d0/e0 in 11.20).
+        Field[] charSequenceArrays = Arrays.stream(ListPreference.getDeclaredFields())
+                .filter(field -> field.getType() == CharSequence[].class).toArray(Field[]::new);
+        if (charSequenceArrays.length < 2) {
+            throw new NoSuchFieldException("ListPreference mEntries/mEntryValues (CharSequence[] fields)");
+        }
+        ListPreference_mEntries = charSequenceArrays[0];
+        ListPreference_mEntries.setAccessible(true);
+        ListPreference_mEntryValues = charSequenceArrays[1];
+        ListPreference_mEntryValues.setAccessible(true);
+
         ZHIntent_ctor = ZHIntent.getConstructor(Class.class, Bundle.class, String.class, Array.newInstance(PageInfoType, 0).getClass());
-        onPreferenceClick_MethodName = Helper.getMethodByParameterTypes(OnPreferenceClickListener, Preference).getName();
+        Method onPreferenceClick = findMethodByParams(OnPreferenceClickListener, new Class<?>[]{Preference}, boolean.class, true);
+        if (onPreferenceClick == null) {
+            throw new NoSuchMethodException("onPreferenceClick (Preference) on " + OnPreferenceClickListener.getName());
+        }
+        onPreferenceClick_MethodName = onPreferenceClick.getName();
+    }
+
+    /** First candidate name whose public method matches the signature, or null. */
+    private static Method findMethodByNameCandidates(Class<?> clazz, String[] names, Class<?>[] params, Class<?> returnType, String description) {
+        for (String name : names) {
+            try {
+                Method method = clazz.getMethod(name, params);
+                if (returnType == void.class ? method.getReturnType() == void.class
+                        : returnType.isAssignableFrom(method.getReturnType())) {
+                    return method;
+                }
+            } catch (NoSuchMethodException ignored) {
+                // try the next candidate name
+            }
+        }
+        return null;
+    }
+
+    /** Name of the first candidate that is a public no-arg int method, or null.
+     *  Final int getters are preferred: the layout-resource getter is final
+     *  in every build, while e.g. getOrder() is not. */
+    private static String findIntGetterName(Class<?> clazz, String[] names) {
+        for (String name : names) {
+            try {
+                Method method = clazz.getMethod(name);
+                if (method.getReturnType() == int.class && Modifier.isFinal(method.getModifiers())) {
+                    return name;
+                }
+            } catch (NoSuchMethodException ignored) {
+                // try the next candidate name
+            }
+        }
+        for (String name : names) {
+            try {
+                if (clazz.getMethod(name).getReturnType() == int.class) {
+                    return name;
+                }
+            } catch (NoSuchMethodException ignored) {
+                // try the next candidate name
+            }
+        }
+        return null;
+    }
+
+    /** Name of the unique abstract no-arg method with the given return type. */
+    private static String findAbstractMethodName(Class<?> clazz, Class<?> returnType, String description) throws NoSuchMethodException {
+        return Arrays.stream(clazz.getDeclaredMethods())
+                .filter(method -> Modifier.isAbstract(method.getModifiers())
+                        && method.getReturnType() == returnType
+                        && method.getParameterCount() == 0).findFirst()
+                .map(Method::getName)
+                .orElseThrow(() -> new NoSuchMethodException("abstract " + description + " () -> " + returnType.getName() + " on " + clazz.getName()));
+    }
+
+    /** All methods matching parameter types and return type, name-sorted. */
+    private static java.util.List<Method> collectMethodsByParams(Class<?> clazz, Class<?>[] params, Class<?> returnType) {
+        java.util.List<Method> result = new java.util.ArrayList<>();
+        for (Class<?> c = clazz; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method method : c.getDeclaredMethods()) {
+                if (Arrays.equals(method.getParameterTypes(), params)
+                        && (returnType == void.class ? method.getReturnType() == void.class
+                        : returnType.isAssignableFrom(method.getReturnType()))
+                        && !result.contains(method)) {
+                    result.add(method);
+                }
+            }
+        }
+        result.sort(java.util.Comparator.comparing(Method::getName));
+        return result;
+    }
+
+    /** First method matching parameter types and return type, or null. */
+    private static Method findMethodByParams(Class<?> clazz, Class<?>[] params, Class<?> returnType, boolean declaredOnly) {
+        if (declaredOnly) {
+            for (Method method : clazz.getDeclaredMethods()) {
+                if (Arrays.equals(method.getParameterTypes(), params)
+                        && (returnType == void.class ? method.getReturnType() == void.class
+                        : returnType.isAssignableFrom(method.getReturnType()))) {
+                    return method;
+                }
+            }
+            return null;
+        }
+        java.util.List<Method> found = collectMethodsByParams(clazz, params, returnType);
+        return found.isEmpty() ? null : found.get(0);
+    }
+
+    /** Preference inner interface classified by its single abstract method. */
+    private static Class<?> findPreferenceListenerInterface(Class<?> preference, boolean changeListener) throws ClassNotFoundException {
+        // getDeclaredClasses() is empty for these jars (the InnerClasses
+        // attribute does not list the listener interfaces), so enumerate the
+        // inner-class letters and classify each candidate by method signature.
+        java.util.List<Class<?>> candidates = new java.util.ArrayList<>(Arrays.asList(preference.getDeclaredClasses()));
+        for (char letter = 'a'; letter <= 'h'; letter++) {
+            try {
+                candidates.add(Class.forName(preference.getName() + "$" + letter, false, preference.getClassLoader()));
+            } catch (ClassNotFoundException ignored) {
+                // letter not used in this build
+            }
+        }
+        for (Class<?> inner : candidates) {
+            if (!inner.isInterface()) {
+                continue;
+            }
+            for (Method method : inner.getDeclaredMethods()) {
+                if (!Modifier.isAbstract(method.getModifiers())) {
+                    continue;
+                }
+                Class<?>[] params = method.getParameterTypes();
+                if (changeListener && params.length == 2 && params[0] == preference
+                        && params[1] == Object.class && method.getReturnType() == boolean.class) {
+                    return inner;
+                }
+                if (!changeListener && params.length == 1 && params[0] == preference
+                        && method.getReturnType() == boolean.class) {
+                    return inner;
+                }
+            }
+        }
+        throw new ClassNotFoundException("Preference " + (changeListener ? "OnPreferenceChangeListener" : "OnPreferenceClickListener") + " interface in " + preference.getName());
+    }
+
+    /** First (fragment, manager, inflater) triple that structurally fits. */
+    private static Class<?>[] resolvePreferenceTriplet(ClassLoader classLoader) throws ClassNotFoundException, NoSuchMethodException {
+        String[][] candidates = {{"androidx.preference.g", "androidx.preference.j", "androidx.preference.i"},
+                {"androidx.preference.f", "androidx.preference.i", "androidx.preference.h"},
+                {"androidx.preference.h", "androidx.preference.k", "androidx.preference.j"}};
+        ClassNotFoundException lastNotFound = null;
+        for (String[] names : candidates) {
+            try {
+                Class<?> fragment = classLoader.loadClass(names[0]);
+                Class<?> manager = classLoader.loadClass(names[1]);
+                Class<?> inflater = classLoader.loadClass(names[2]);
+                if (findMethodByParams(fragment, new Class<?>[]{CharSequence.class}, Preference, false) == null
+                        || collectMethodsByParams(fragment, new Class<?>[]{int.class}, void.class).isEmpty()
+                        || findMethodByParams(manager, new Class<?>[]{String.class}, void.class, true) == null
+                        || findMethodByParams(manager, new Class<?>[]{CharSequence.class}, Preference, true) == null
+                        || findMethodByParams(inflater, new Class<?>[]{XmlPullParser.class, PreferenceGroup}, Preference, true) == null
+                        || findMethodByParams(inflater, new Class<?>[]{int.class, PreferenceGroup}, Preference, true) == null) {
+                    continue;
+                }
+                return new Class<?>[]{fragment, manager, inflater};
+            } catch (ClassNotFoundException e) {
+                lastNotFound = e;
+            }
+        }
+        if (lastNotFound != null) {
+            throw lastNotFound;
+        }
+        throw new NoSuchMethodException("no androidx.preference fragment/manager/inflater triple provides findPreference/addPreferencesFromResource/setSharedPreferencesName/inflate");
+    }
+
+    /** Inner class implementing SeekBar.OnSeekBarChangeListener for a SeekBarPreference. */
+    private static Class<?> findSeekBarChangeListenerClass(Class<?> seekBarPreference) throws ClassNotFoundException {
+        for (Class<?> inner : seekBarPreference.getDeclaredClasses()) {
+            if (SeekBar.OnSeekBarChangeListener.class.isAssignableFrom(inner)
+                    && Helper.findFieldByType(inner, seekBarPreference) != null) {
+                return inner;
+            }
+        }
+        for (String name : new String[]{"$1", "$a", "$b"}) {
+            try {
+                Class<?> candidate = Class.forName(seekBarPreference.getName() + name, false, seekBarPreference.getClassLoader());
+                if (SeekBar.OnSeekBarChangeListener.class.isAssignableFrom(candidate)
+                        && Helper.findFieldByType(candidate, seekBarPreference) != null) {
+                    return candidate;
+                }
+            } catch (ClassNotFoundException ignored) {
+                // try the next candidate name
+            }
+        }
+        throw new ClassNotFoundException("SeekBarPreference OnSeekBarChangeListener inner class in " + seekBarPreference.getName());
     }
 
     @Override
     public void hook() throws Throwable {
-        XposedBridge.hookMethod(Helper.getMethodByParameterTypes(PreferenceInflater, int.class, PreferenceGroup), new XC_MethodHook() {
+        XposedBridge.hookMethod(inflateByResource, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 XmlResourceParser parser;
@@ -341,7 +637,7 @@ public class ZhihuPreference implements IHook {
                 }
             }
         });
-        XposedBridge.hookMethod(Helper.getMethodByParameterTypes(BasePreferenceFragment, Bundle.class, String.class), new XC_MethodHook() {
+        XposedBridge.hookMethod(baseInitMethod, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 if (param.thisObject.getClass() == DebugFragment) {
@@ -651,7 +947,7 @@ public class ZhihuPreference implements IHook {
                 return false;
             }
         });
-        XposedBridge.hookMethod(Helper.getMethodByParameterTypes(DebugFragment, Preference, Object.class), new XC_MethodReplacement() {
+        XposedBridge.hookMethod(debugOnPreferenceChangeMethod, new XC_MethodReplacement() {
             @Override
             protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
                 if ((boolean) param.args[1]) {
@@ -663,7 +959,7 @@ public class ZhihuPreference implements IHook {
                 return true;
             }
         });
-        XposedBridge.hookMethod(Helper.getMethodByParameterTypes(EditTextPreference, String.class), new XC_MethodHook() {
+        XposedBridge.hookMethod(editTextSetTextMethod, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 Object thisObject = param.thisObject;
@@ -689,7 +985,7 @@ public class ZhihuPreference implements IHook {
                 SeekBarPreference_mMin.setInt(param.thisObject, 1);
             }
         });
-        XposedBridge.hookMethod(Helper.getMethodByParameterTypes(SeekBarPreference, int.class, boolean.class), new XC_MethodHook() {
+        XposedBridge.hookMethod(seekBarProgressMethod, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 Object thisObject = param.thisObject;
