@@ -74,14 +74,33 @@ public class Hooks {
 
     public static void init(final ClassLoader classLoader) {
         for (IHook hook : hooks) {
+            // Two phases: a failed init() leaves the hook's fields unset, so
+            // hook() must not run; a failed hook() must not block other hooks.
             try {
                 hook.init(classLoader);
+            } catch (Throwable e) {
+                reportFailure(hook, "init", e);
+                continue;
+            }
+            try {
                 hook.hook();
             } catch (Throwable e) {
-                if (!Helper.prefs.getBoolean("switch_hidetoast", false))
-                    Helper.toast(hook.getName() + "功能加载失败，可能不支持当前版本知乎: " + Helper.packageInfo.versionName, Toast.LENGTH_LONG);
-                XposedBridge.log("[Zhiliao] " + e);
+                reportFailure(hook, "hook", e);
             }
         }
+    }
+
+    private static void reportFailure(IHook hook, String phase, Throwable error) {
+        // Guarded: a missing prefs/packageInfo must not mask the real error
+        // or abort the loop for the remaining hooks.
+        if (Helper.prefs != null && Helper.packageInfo != null
+                && !Helper.prefs.getBoolean("switch_hidetoast", false)) {
+            Helper.toast(hook.getName() + "功能加载失败，可能不支持当前版本知乎: "
+                    + Helper.packageInfo.versionName, Toast.LENGTH_LONG);
+        }
+        XposedBridge.log("[Zhiliao][兼容性][" + (Helper.packageInfo != null
+                ? Helper.packageInfo.versionName : "?") + "/" + Helper.versionCode
+                + "][" + hook.getName() + "][" + phase + "] " + error);
+        XposedBridge.log(error);
     }
 }

@@ -70,7 +70,20 @@ public class Tag implements IHook {
         try {
             onBindData = BaseTemplateNewFeedHolder.getMethod("onBindData", Object.class);
         } catch (NoSuchMethodException e) {
-            onBindData = BaseTemplateNewFeedHolder.getDeclaredMethod("a", TemplateFeed);
+            // 11.19.0: BaseTemplateNewFeedHolder.onBindData(Object) is protected,
+            // so getMethod() misses it and the old a(TemplateFeed) fallback does
+            // not exist there. Walk the declared hierarchy (stopping before
+            // SugarHolder, whose onBindData(T) is only the abstract generic
+            // declaration) and make the method accessible.
+            onBindData = findDeclaredMethod(BaseTemplateNewFeedHolder, "onBindData", SugarHolder, Object.class);
+            if (onBindData == null) {
+                // Older versions (<= 8.49.0) bind via a(TemplateFeed) instead.
+                onBindData = findDeclaredMethod(BaseTemplateNewFeedHolder, "a", null, TemplateFeed);
+            }
+        }
+        if (onBindData == null) {
+            throw new NoSuchMethodException("onBindData(Object) / a(TemplateFeed) on "
+                    + BaseTemplateNewFeedHolder.getName());
         }
 
         Class<?> SDUICard = null;
@@ -79,7 +92,14 @@ public class Tag implements IHook {
         } catch (ClassNotFoundException ignored) {
         }
         if (SDUICard != null) {
-            card_onBindData = SDUICard.getMethod("onBindData", Object.class);
+            try {
+                card_onBindData = SDUICard.getMethod("onBindData", Object.class);
+            } catch (NoSuchMethodException e) {
+                // Tolerate a protected onBindData(Object) (as on
+                // BaseTemplateNewFeedHolder in 11.19.0); null disables only
+                // the SDUI hook in hook(), which already null-checks it.
+                card_onBindData = findDeclaredMethod(SDUICard, "onBindData", SugarHolder, Object.class);
+            }
 
             SDUICard_view = Helper.findFieldByType(SDUICard, View.class);
             if (SDUICard_view == null) {
@@ -103,6 +123,25 @@ public class Tag implements IHook {
             Line_elements.setAccessible(true);
             Avatar = classLoader.loadClass("com.zhihu.android.ui.shared.sdui.model.Avatar");
         }
+    }
+
+    /**
+     * Finds a declared method on {@code clazz} or its superclasses, making it
+     * accessible. Stops before {@code stopExclusive} (if non-null) so a generic
+     * declaration in a distant base class is not mistaken for the real
+     * override; never looks at {@link Object}. Returns null when absent.
+     */
+    static Method findDeclaredMethod(Class<?> clazz, String name, Class<?> stopExclusive, Class<?>... params) {
+        for (Class<?> c = clazz; c != null && c != Object.class && c != stopExclusive; c = c.getSuperclass()) {
+            try {
+                Method method = c.getDeclaredMethod(name, params);
+                method.setAccessible(true);
+                return method;
+            } catch (NoSuchMethodException ignored) {
+                // try the next superclass
+            }
+        }
+        return null;
     }
 
     @SuppressLint("DiscouragedApi")

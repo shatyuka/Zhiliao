@@ -28,54 +28,105 @@ public class AutoRefresh implements IHook {
         return "禁止自动刷新";
     }
 
+    private static void log(String msg) {
+        try {
+            XposedBridge.log("[Zhiliao][AutoRefresh] " + msg);
+        } catch (Throwable ignored) {
+            System.err.println("[Zhiliao][AutoRefresh] " + msg);
+        }
+    }
+
+    /**
+     * Resolve a BaseTabChildFragment entry by its stable name first, then
+     * by the legacy obfuscated single-letter name. Each entry resolves
+     * independently so one missing entry never masks the other.
+     */
+    private static Method resolveBooleanMethod(Class<?> clazz, String named, String obfuscated) {
+        try {
+            return clazz.getMethod(named, boolean.class);
+        } catch (NoSuchMethodException ignored) {
+            try {
+                return clazz.getMethod(obfuscated, boolean.class);
+            } catch (NoSuchMethodException ignored2) {
+                return null;
+            }
+        }
+    }
+
     @Override
     public void init(ClassLoader classLoader) throws Throwable {
         try {
             Class<?> BaseTabChildFragment = classLoader.loadClass("com.zhihu.android.app.feed.ui.fragment.BaseTabChildFragment");
-            try {
-                returnTopOrRefresh = BaseTabChildFragment.getMethod("a", boolean.class);
-                returnTopAndRefresh = BaseTabChildFragment.getMethod("b", boolean.class);
-            } catch (NoSuchMethodException ignored) {
-                try {
-                    returnTopOrRefresh = BaseTabChildFragment.getMethod("returnTopOrRefresh", boolean.class);
-                    returnTopAndRefresh = BaseTabChildFragment.getMethod("returnTopAndRefresh", boolean.class);
-                } catch (NoSuchMethodException ignored2) {
-                }
+            // Valid in 11.20.0: public int returnTopOrRefresh(boolean).
+            // returnTopAndRefresh(boolean) is gone in 11.20.0.
+            returnTopOrRefresh = resolveBooleanMethod(BaseTabChildFragment, "returnTopOrRefresh", "a");
+            if (returnTopOrRefresh == null) {
+                log("BaseTabChildFragment.returnTopOrRefresh(boolean) missing, skipping that target");
+            } else if (returnTopOrRefresh.getReturnType() != int.class
+                    && returnTopOrRefresh.getReturnType() != Integer.class) {
+                log("returnTopOrRefresh return type is " + returnTopOrRefresh.getReturnType().getName()
+                        + " (expected int); hook will block by result instead of returning 1");
             }
-        } catch (ClassNotFoundException ignored) {
+            returnTopAndRefresh = resolveBooleanMethod(BaseTabChildFragment, "returnTopAndRefresh", "b");
+            if (returnTopAndRefresh == null) {
+                log("BaseTabChildFragment.returnTopAndRefresh(boolean) missing, skipping that target");
+            }
+        } catch (ClassNotFoundException e) {
+            log("BaseTabChildFragment not found: " + e.getMessage());
         }
 
         try {
             Class<?> FeedAutoRefreshManager = classLoader.loadClass("com.zhihu.android.app.feed.util.FeedAutoRefreshManager");
             findTryRefreshMethod(FeedAutoRefreshManager);
-        } catch (ClassNotFoundException ignored) {
-            Helper.findClass(classLoader, "com.zhihu.android.app.feed.util.", 0, 1, this::findTryRefreshMethod);
+        } catch (Throwable e) {
+            try {
+                Helper.findClass(classLoader, "com.zhihu.android.app.feed.util.", 0, 1, this::findTryRefreshMethod);
+            } catch (Throwable e2) {
+                log("FeedAutoRefreshManager lookup failed: " + e2);
+            }
+        }
+        // Valid in 11.20.0: FeedAutoRefreshManager.E(long, int, dy1.l, hc0.m)
+        // satisfies the structural predicate (void, 4 params, long, int,
+        // interface, abstract class).
+        if (tryRefresh == null) {
+            log("FeedAutoRefreshManager tryRefresh not resolved, skipping that target");
         }
 
-        Helper.findClass(classLoader, "com.zhihu.android.app.feed.ui2.feed.a.", 0, 1,
-                (Class<?> clazz) -> {
-                    if (clazz.getDeclaredField("c").getType() == AtomicBoolean.class) {
-                        Class<?> FeedRemoteDataSource = clazz.getDeclaredField("a").getType();
-                        Method[] methods = FeedRemoteDataSource.getMethods();
-                        for (Method method : methods) {
-                            if ((method.getParameterCount() == 2 && method.getParameterTypes()[1] != Object.class) ||
-                                    (method.getParameterCount() == 3 && method.getParameterTypes()[2] == boolean.class)) {
-                                Class<?> FeedParams = method.getParameterTypes()[0];
-                                Params_nextUrl = FeedParams.getDeclaredField("f");
-                                Params_nextUrl.setAccessible(true);
-                                fetchFeed = method;
-                                return true;
+        // Legacy fetchFeed source: com.zhihu.android.app.feed.ui2.feed.a.*
+        // The package has 0 classes in 11.20.0, so this stays null there
+        // and is skipped; a resolution failure must not abort init.
+        try {
+            Helper.findClass(classLoader, "com.zhihu.android.app.feed.ui2.feed.a.", 0, 1,
+                    (Class<?> clazz) -> {
+                        if (clazz.getDeclaredField("c").getType() == AtomicBoolean.class) {
+                            Class<?> FeedRemoteDataSource = clazz.getDeclaredField("a").getType();
+                            Method[] methods = FeedRemoteDataSource.getMethods();
+                            for (Method method : methods) {
+                                if ((method.getParameterCount() == 2 && method.getParameterTypes()[1] != Object.class) ||
+                                        (method.getParameterCount() == 3 && method.getParameterTypes()[2] == boolean.class)) {
+                                    Class<?> FeedParams = method.getParameterTypes()[0];
+                                    Params_nextUrl = FeedParams.getDeclaredField("f");
+                                    Params_nextUrl.setAccessible(true);
+                                    fetchFeed = method;
+                                    return true;
+                                }
                             }
                         }
-                    }
-                    return false;
-                });
+                        return false;
+                    });
+        } catch (Throwable e) {
+            log("ui2.feed.a.* fetchFeed lookup failed: " + e);
+        }
+        if (fetchFeed == null) {
+            log("fetchFeed not resolved (ui2.feed.a.* empty in 11.20.0), skipping that target");
+        }
 
         try {
             Class<?> FeedFragment = classLoader.loadClass("com.zhihu.android.app.feed.ui2.feed.FeedFragment");
             try {
                 ui2_refresh = FeedFragment.getDeclaredMethod("refresh", boolean.class);
             } catch (NoSuchMethodException ignored) {
+                log("FeedFragment.refresh(boolean) missing, skipping that target");
             }
             Method[] methods = FeedFragment.getMethods();
             for (Method method : methods) {
@@ -84,12 +135,32 @@ public class AutoRefresh implements IHook {
                     break;
                 }
             }
+            // 11.20.0 exposes sb(boolean, hc0.m) / vl(boolean, hc0.m) in
+            // place of the old a(boolean, refreshType). Their semantics
+            // are not statically proven, so they are deliberately NOT
+            // hooked: hooking an unproven refresh entry could break
+            // manual refresh. Only the legacy a(boolean, X) name is used.
+            if (ui2_refreshWithType == null) {
+                for (Method method : methods) {
+                    if ((method.getName().equals("sb") || method.getName().equals("vl"))
+                            && method.getParameterCount() == 2 && method.getParameterTypes()[0] == boolean.class) {
+                        log("FeedFragment." + method.getName() + "(boolean, "
+                                + method.getParameterTypes()[1].getName()
+                                + ") present but semantics unproven, not hooked");
+                        break;
+                    }
+                }
+            }
             try {
                 Class<?> ZHObjectList = classLoader.loadClass("com.zhihu.android.api.model.ZHObjectList");
                 ui2_postRefreshSucceed = FeedFragment.getDeclaredMethod("postRefreshSucceed", ZHObjectList);
-            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable e) {
+                // ZHObjectList missing or no postRefreshSucceed overload:
+                // degrade this target only, keep ui2_refresh.
+                log("FeedFragment.postRefreshSucceed(ZHObjectList) missing, skipping that target: " + e);
             }
-        } catch (ClassNotFoundException ignored) {
+        } catch (ClassNotFoundException e) {
+            log("FeedFragment not found: " + e.getMessage());
         }
     }
 
@@ -101,7 +172,15 @@ public class AutoRefresh implements IHook {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         if ((boolean) param.args[0]) {
-                            param.setResult(1);
+                            // 11.20.0 / legacy: returns int, 1 = already at
+                            // top, suppresses the refresh. Non-int returns
+                            // fall back to blocking by result.
+                            if (returnTopOrRefresh.getReturnType() == int.class
+                                    || returnTopOrRefresh.getReturnType() == Integer.class) {
+                                param.setResult(1);
+                            } else {
+                                param.setResult(null);
+                            }
                         }
                     }
                 });
@@ -126,8 +205,10 @@ public class AutoRefresh implements IHook {
                 XposedBridge.hookMethod(fetchFeed, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                        Object params = param.args[0];
-                        String nextUrl = (String) Params_nextUrl.get(params);
+                        if (Params_nextUrl == null || param.args.length == 0 || param.args[0] == null) {
+                            return;
+                        }
+                        String nextUrl = (String) Params_nextUrl.get(param.args[0]);
                         if (nextUrl == null) {
                             param.setResult(null);
                         }
